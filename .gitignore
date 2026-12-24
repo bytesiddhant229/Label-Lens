@@ -1,1 +1,35 @@
+# Byte-compiled / virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
 venv/
+.venv/
+env/
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Database & uploads
+*.db
+*.sqlite
+*.sqlite3
+uploads/
+samples/
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# EasyOCR / PyTorch caches & logs
+*.log
+.EasyOCR/
+models/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
