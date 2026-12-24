@@ -33,3 +33,6 @@ models/
 .idea/
 .DS_Store
 Thumbs.db
+
+.cache/
+nutrition_log.json

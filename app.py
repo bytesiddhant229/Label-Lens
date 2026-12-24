@@ -1,6 +1,8 @@
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = lambda *a, **kw: None
 from flask import Flask, jsonify, request
-from health_service import evaluate_ocr_with_llm
 from tracker_service import get_totals, log_entry
 from vlm_service import analyze_label_image
 
@@ -28,7 +30,7 @@ def scan():
 
     show_nutrition = _flag("nutrition")
     check_healthy = _flag("healthy")
-    track = _flag("track")  # Strictly opt-in; never logs unless explicitly true
+    track = _flag("track")
 
     try:
         analysis = analyze_label_image(file.read())
@@ -38,37 +40,38 @@ def scan():
         return jsonify({"error": f"VLM analysis failed: {exc}"}), 502
 
     result = {
+        "product": analysis["product"],
+        "ingredients": analysis["ingredients"],
+        "flagged_ingredients": analysis["flagged_ingredients"],
+        "processing_indicators": analysis["processing_indicators"],
+        "allergens": analysis["allergens"],
+        "confidence": analysis["confidence"],
+        "missing_information": analysis["missing_information"],
+        "ocr_text": analysis["ocr_text"],
         "text": analysis["text"],
         "time_taken_s": analysis["time_taken_s"],
         "file_size_kb": analysis["file_size_kb"],
+        "cached": analysis.get("cached", False),
     }
 
     if show_nutrition:
         result["nutrition"] = analysis["nutrition"]
     if check_healthy:
-        result["health_check"] = analysis["health_check"]
+        result["health_assessment"] = analysis["health_assessment"]
+        result["health_check"] = {
+            "healthy": analysis["health_assessment"]["healthy"],
+            "score": analysis["health_assessment"]["score"],
+            "classification": analysis["health_assessment"]["classification"],
+            "summary": analysis["health_assessment"]["explanation"],
+            "provider": analysis["health_assessment"]["provider"],
+        }
     if track:
         label = request.form.get("label", file.filename or "Scanned item")
         day = request.form.get("date")
-        result["tracker"] = log_entry(label, analysis["nutrition"], day=day)
+        nut_to_log = analysis["nutrition"]["per_serving"] or analysis["nutrition"]["per_100g"]
+        result["tracker"] = log_entry(label, nut_to_log, day=day)
 
     return jsonify(result)
-
-
-@app.post("/track")
-def track_item():
-    payload = request.get_json(silent=True) or {}
-    label = payload.get("label") or request.form.get("label") or "Tracked item"
-    day = payload.get("date") or request.form.get("date")
-    nutrition = payload.get("nutrition")
-
-    if not isinstance(nutrition, dict):
-        text = payload.get("text") or request.form.get("text", "")
-        if not text:
-            return jsonify({"error": "provide nutrition object or text to track"}), 400
-        nutrition = evaluate_ocr_with_llm(text)["nutrition"]
-
-    return jsonify(log_entry(label, nutrition, day=day)), 201
 
 
 @app.get("/tracker")
@@ -77,4 +80,4 @@ def tracker():
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    app.run(host="0.0.0.0", port=5000, debug=True)
