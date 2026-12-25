@@ -262,10 +262,16 @@ def assemble_analysis_payload(
         else meta_text["servings_per_package"]
     )
 
+    def _clean_str_or_none(v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s if s else None
+
     product = {
-        "category": prod.get("category"),
-        "product_name": prod.get("product_name"),
-        "brand": prod.get("brand"),
+        "category": _clean_str_or_none(prod.get("category")),
+        "product_name": _clean_str_or_none(prod.get("product_name")),
+        "brand": _clean_str_or_none(prod.get("brand")),
         "serving_size_g": serving_size_g,
         "package_weight_g": package_weight_g,
         "servings_per_package": servings_per_package,
@@ -284,10 +290,17 @@ def assemble_analysis_payload(
     sanity_issues = validate_per_100g_sanity(nutrition["per_100g"])
 
     ing_analysis = analyze_ingredients(raw_ingredients, raw_text=raw_text)
-    explicit_allergens = extract_allergens_from_text(
-        " ".join([str(a) for a in (raw_allergens or [])]) + " " + (raw_text or "")
+    raw_all_list = [str(a).strip().lower() for a in (raw_allergens or []) if str(a).strip()]
+    has_allergen_cue = bool(
+        raw_all_list
+        or re.search(r"\b(?:allergen|contains|may\s+contain)\b", raw_text or "", flags=re.IGNORECASE)
     )
-    allergens = sorted(set(ing_analysis["allergens"]) | set(explicit_allergens))
+    explicit_allergens = extract_allergens_from_text(
+        " ".join(raw_all_list) + " " + (raw_text or "")
+    ) if has_allergen_cue else []
+    # Only keep ingredient-derived allergens if ingredients were actually visible
+    ing_allergens = ing_analysis["allergens"] if ing_analysis["ingredients"] else []
+    allergens = sorted(set(ing_allergens) | set(explicit_allergens))
 
     health_assessment = evaluate_health_rule_based(
         nutrition_per_100g=nutrition["per_100g"],
@@ -333,9 +346,11 @@ def assemble_analysis_payload(
         ),
         2,
     )
+    if not ing_analysis["ingredients"]:
+        missing_info.append("allergens")
     serving_conf = 0.9 if serving_size_g is not None else 0.2
-    ing_conf = 0.85 if ing_analysis["ingredients"] else 0.2
-    allergen_conf = 0.85 if allergens or ing_analysis["ingredients"] else 0.3
+    ing_conf = 0.85 if ing_analysis["ingredients"] else 0.1
+    allergen_conf = 0.85 if allergens else (0.4 if ing_analysis["ingredients"] else 0.1)
     overall_conf = round(
         (ocr_confidence + nut_conf + serving_conf + ing_conf + allergen_conf) / 5.0,
         2,
@@ -384,11 +399,14 @@ def analyze_label_image(image_bytes: bytes, use_cache: bool = True) -> Dict[str,
     image_b64, quality = _prep_image_b64(image_bytes, max_side=max_side)
 
     prompt = (
-        "Read this food label carefully. Do NOT guess missing numbers or convert zero to null. "
-        "Check the table header first: if it says 'Per 100 g', set basis to 'per_100g' even if serving_size_g is 16 g. "
-        "Include BOTH 'Contains' and 'May Contain' allergens (e.g., milk, sulphites, wheat, soy). "
+        "Read this food label strictly from visible pixels. Do NOT guess, infer, or hallucinate. "
+        "If no Ingredients section is visible in the image, return ingredients as [] and do NOT list ingredients in raw_text. "
+        "If no Contains/May Contain/Allergen text is visible in the image, return allergens as []. "
+        "If brand/product_name/category are not visible, return null (not empty string). "
+        "Do NOT convert zero to null. Check the table header first: if it says 'Per 100 g', set basis to 'per_100g' even if serving_size_g is 20 g. "
         "Distinguish total_sugar_g from added_sugar_g, and sodium_mg from salt. "
-        "Keep raw_text concise (only nutrition table + ingredients + allergens). Only list genuinely missing or illegible fields in missing_information and uncertain_fields (never 'for other units')."
+        "Keep raw_text concise (only visible lines), with NO duplicate ingredients. "
+        "Only list genuinely missing or illegible fields in missing_information and uncertain_fields (never 'for other units')."
     )
 
     payload = {
@@ -402,6 +420,7 @@ def analyze_label_image(image_bytes: bytes, use_cache: bool = True) -> Dict[str,
             "temperature": 0,
             "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "2048")),
             "num_predict": int(os.getenv("OLLAMA_NUM_PREDICT", "900")),
+            "repeat_penalty": float(os.getenv("OLLAMA_REPEAT_PENALTY", "1.15")),
         },
     }
 

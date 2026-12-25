@@ -26,6 +26,23 @@ FLAG_RULES = [
 ]
 
 
+def _dedupe_preserve_order(items: List[str], max_items: int = 80) -> List[str]:
+    deduped: List[str] = []
+    seen = set()
+    for raw in items:
+        cleaned = re.sub(r"\s+", " ", str(raw or "")).strip(" .;,\n\t")
+        if not cleaned or len(cleaned) <= 1:
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(cleaned)
+        if len(deduped) >= max_items:
+            break
+    return deduped
+
+
 def parse_ingredients_list(raw_text: str) -> List[str]:
     if not raw_text:
         return []
@@ -37,8 +54,8 @@ def parse_ingredients_list(raw_text: str) -> List[str]:
         maxsplit=1,
         flags=re.IGNORECASE,
     )[0]
-    parts = [re.sub(r"\s+", " ", p).strip(" .;,\n\t") for p in re.split(r",|;", segment)]
-    return [p for p in parts if p and len(p) > 1]
+    parts = re.split(r",|;", segment)
+    return _dedupe_preserve_order(parts)
 
 
 def extract_allergens_from_text(text: str) -> List[str]:
@@ -52,11 +69,12 @@ def extract_allergens_from_text(text: str) -> List[str]:
 
 def analyze_ingredients(raw_ingredients: Any, raw_text: str = "") -> Dict[str, Any]:
     if isinstance(raw_ingredients, list):
-        items = [re.sub(r"\s+", " ", str(x)).strip() for x in raw_ingredients if str(x).strip()]
+        items = _dedupe_preserve_order([str(x) for x in raw_ingredients])
     else:
         items = parse_ingredients_list(str(raw_ingredients or raw_text or ""))
 
     flagged: List[Dict[str, str]] = []
+    seen_flags = set()
     combined_source = " | ".join(items) + " " + (raw_text or "")
     allergens_set = set(extract_allergens_from_text(combined_source))
     processing_signals = set()
@@ -65,13 +83,16 @@ def analyze_ingredients(raw_ingredients: Any, raw_text: str = "") -> Dict[str, A
         low = item.lower()
         for category, category_label, patterns, concern, severity in FLAG_RULES:
             if any(re.search(pat, low) for pat in patterns):
-                flagged.append({
-                    "ingredient": item,
-                    "category": category_label,
-                    "reason": f"Matched {category} indicator in ingredient text",
-                    "concern": concern,
-                    "severity_note": severity,
-                })
+                flag_key = (low, category)
+                if flag_key not in seen_flags:
+                    seen_flags.add(flag_key)
+                    flagged.append({
+                        "ingredient": item,
+                        "category": category_label,
+                        "reason": f"Matched {category} indicator in ingredient text",
+                        "concern": concern,
+                        "severity_note": severity,
+                    })
                 if category in {
                     "partially_hydrogenated_oil",
                     "hydrogenated_oil",

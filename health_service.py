@@ -204,7 +204,20 @@ def evaluate_health_rule_based(
             "Ingredient processing indicators detected (reported separately from nutrition score)."
         )
 
-    healthy = final_score >= 60 and trans_fat_ok(trans_fat)
+    # Guardrail: prevent high-sodium or high-saturated-fat snacks from being marked healthy
+    high_sodium_breach = sodium is not None and sodium > 600
+    high_sat_fat_breach = sat_fat is not None and sat_fat > 5.0
+    healthy = (
+        final_score >= 60
+        and trans_fat_ok(trans_fat)
+        and not high_sodium_breach
+        and not high_sat_fat_breach
+    )
+    if (high_sodium_breach or high_sat_fat_breach) and final_score >= 60:
+        warnings.append(
+            "Marked non-healthy due to FSSAI/WHO-level high sodium (>600 mg/100g) or saturated fat (>5 g/100g)."
+        )
+
     explanation = (
         f"Deterministic rule-based score {final_score}/100 ({classification}) "
         f"computed over {len(WEIGHTS) - len(missing_metrics)}/{len(WEIGHTS)} available nutrient metrics."
