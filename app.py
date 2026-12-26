@@ -1,20 +1,77 @@
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any, Dict
+
 try:
     from dotenv import load_dotenv
+    load_dotenv()
 except ImportError:
-    load_dotenv = lambda *a, **kw: None
+    pass
+
 from flask import Flask, jsonify, request
-from tracker_service import get_totals, log_entry
-from vlm_service import analyze_label_image
 
-load_dotenv()
+from reader import scan_label
+from rules import FIELDS
+
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
+STORE = Path(os.getenv("TRACKER_PATH", "nutrition_log.json"))
+LOCK = threading.Lock()
 
 
-def _flag(name: str) -> bool:
-    raw = request.form.get(name, request.args.get(name))
-    if raw is None:
-        return False
-    return raw.strip().lower() in {"1", "true", "yes"}
+def _load_log_unlocked() -> Dict[str, Any]:
+    if not STORE.exists():
+        return {}
+    return json.loads(STORE.read_text(encoding="utf-8"))
+
+
+def _save_log_unlocked(data: Dict[str, Any]) -> None:
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STORE.with_name(f".{STORE.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, STORE)
+
+
+def totals(day: str) -> Dict[str, Any]:
+    with LOCK:
+        entries = list(_load_log_unlocked().get(day, []))
+    sums = {k: round(sum(float(e["nutrition"].get(k) or 0.0) for e in entries), 2) for k in FIELDS}
+    return {"date": day, "entries_count": len(entries), "totals": sums, "entries": entries}
+
+
+def log_food(result: Dict[str, Any], form: Any, default_label: str) -> Dict[str, Any]:
+    nutrition = result["nutrition"]
+    if form.get("grams"):
+        grams = float(form["grams"])
+        if grams <= 0:
+            raise ValueError("grams must be positive")
+        column, factor = nutrition["per_100"], grams / 100.0
+    else:
+        servings = float(form.get("servings") or 1)
+        if servings <= 0:
+            raise ValueError("servings must be positive")
+        column, factor = nutrition["per_serving"], servings
+
+    if all(v is None for v in column.values()):
+        return {"error": "Not logged: missing nutrition values for selected basis."}
+
+    day = date.fromisoformat(form.get("date") or date.today().isoformat()).isoformat()
+    raw_label = form.get("label") or result["product"]["name"] or default_label
+    entry = {
+        "label": str(raw_label).strip(),
+        "nutrition": {k: None if v is None else round(v * factor, 2) for k, v in column.items()},
+    }
+    with LOCK:
+        data = _load_log_unlocked()
+        data.setdefault(day, []).append(entry)
+        _save_log_unlocked(data)
+    return {"entry": entry, **totals(day)}
 
 
 @app.get("/health")
@@ -24,59 +81,57 @@ def health():
 
 @app.post("/scan")
 def scan():
-    file = request.files.get("image")
-    if not file:
-        return jsonify({"error": "image required"}), 400
+    files = request.files.getlist("image")
+    if not 1 <= len(files) <= 4:
+        return jsonify({"error": "Send 1 to 4 'image' files."}), 400
+    payloads = [f.read() for f in files]
+    if any(not b for b in payloads):
+        return jsonify({"error": "One or more uploaded images are empty."}), 400
 
-    show_nutrition = _flag("nutrition")
-    check_healthy = _flag("healthy")
-    track = _flag("track")
-
+    start = time.perf_counter()
     try:
-        analysis = analyze_label_image(file.read())
+        result = scan_label(payloads)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
-        return jsonify({"error": f"VLM analysis failed: {exc}"}), 502
+        app.logger.exception("scan failed")
+        return jsonify({"error": f"Label analysis failed: {exc}"}), 502
 
-    result = {
-        "product": analysis["product"],
-        "ingredients": analysis["ingredients"],
-        "flagged_ingredients": analysis["flagged_ingredients"],
-        "processing_indicators": analysis["processing_indicators"],
-        "allergens": analysis["allergens"],
-        "confidence": analysis["confidence"],
-        "missing_information": analysis["missing_information"],
-        "ocr_text": analysis["ocr_text"],
-        "text": analysis["text"],
-        "time_taken_s": analysis["time_taken_s"],
-        "file_size_kb": analysis["file_size_kb"],
-        "cached": analysis.get("cached", False),
-    }
+    if request.values.get("track", "").lower() in {"1", "true", "yes"}:
+        try:
+            result["tracker"] = log_food(result, request.values, files[0].filename or "Scanned item")
+        except ValueError as exc:
+            result["tracker"] = {"error": f"Not logged: {exc}"}
 
-    if show_nutrition:
-        result["nutrition"] = analysis["nutrition"]
-    if check_healthy:
-        result["health_assessment"] = analysis["health_assessment"]
-        result["health_check"] = {
-            "healthy": analysis["health_assessment"]["healthy"],
-            "score": analysis["health_assessment"]["score"],
-            "classification": analysis["health_assessment"]["classification"],
-            "summary": analysis["health_assessment"]["explanation"],
-            "provider": analysis["health_assessment"]["provider"],
-        }
-    if track:
-        label = request.form.get("label", file.filename or "Scanned item")
-        day = request.form.get("date")
-        nut_to_log = analysis["nutrition"]["per_serving"] or analysis["nutrition"]["per_100g"]
-        result["tracker"] = log_entry(label, nut_to_log, day=day)
-
+    result["time_taken_s"] = round(time.perf_counter() - start, 2)
     return jsonify(result)
 
 
 @app.get("/tracker")
 def tracker():
-    return jsonify(get_totals(request.args.get("date")))
+    day_param = request.args.get("date") or date.today().isoformat()
+    try:
+        day = date.fromisoformat(day_param).isoformat()
+    except ValueError:
+        return jsonify({"error": "Invalid date. Use YYYY-MM-DD."}), 400
+    return jsonify(totals(day))
+
+
+@app.delete("/tracker")
+def clear_tracker():
+    day_param = request.args.get("date")
+    with LOCK:
+        data = _load_log_unlocked()
+        if day_param:
+            try:
+                day = date.fromisoformat(day_param).isoformat()
+            except ValueError:
+                return jsonify({"error": "Invalid date. Use YYYY-MM-DD."}), 400
+            data.pop(day, None)
+        else:
+            data.clear()
+        _save_log_unlocked(data)
+    return jsonify({"status": "cleared"})
 
 
 if __name__ == "__main__":
